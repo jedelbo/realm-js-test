@@ -5,9 +5,10 @@
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "sync": "node sync-client.js"
   },
   "dependencies": {
-    "realm": "^20.2.0"
+    "realm": "file:../realm-js/packages/realm"
   }
 }

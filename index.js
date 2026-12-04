@@ -50,4 +50,6 @@ try {
   }
 } finally {
   realm.close();
+  // Lets Node.js exit: the SDK keeps the event loop alive until shut down.
+  Realm.shutdown();
 }
