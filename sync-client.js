@@ -2,8 +2,15 @@
 // realm-sync-client in JavaScript: log in at a token issuer, open a
 // synchronized Realm and read or write a few notes in it.
 //
-//   node sync-client.js --issuer URL --user NAME --server URL --path /realm
-//                       --file LOCAL.realm [--add TEXT] [--watch]
+//   node sync-client.js --issuer URL --app ID --user NAME
+//                       [--add TEXT] [--watch]
+//
+// It logs in with Realm.App, which asks the issuer for the sync server's URL
+// (GET /location) and keeps the access token fresh with the refresh token.
+// The issuer lets the user in if they have been granted the app, and the
+// client syncs the app's Realm.
+// The login is kept in memory only, and the refresh token is revoked when
+// the client exits.
 //
 // The Realm has a single class, Note. Every run downloads the server's
 // state, optionally adds a note, uploads it, and prints all notes. With
@@ -11,18 +18,22 @@
 // It is the JavaScript counterpart of realm-sync-client in realm-core
 // (src/realm/exec/realm_sync_client.cpp). See --help.
 
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import Realm from "realm";
 
-const usage = `Usage: node sync-client.js --issuer URL --user NAME --server URL --path PATH --file FILE [options]
+const usage = `Usage: node sync-client.js --issuer URL --app ID --user NAME [options]
 
 Required:
   --issuer URL                  Token issuer, e.g. https://auth.example.com or http://127.0.0.1:8080.
+                                It tells the client where the sync server is.
+  --app ID                      App id. The client syncs the app's Realm, if the user has
+                                been granted the app.
   --user NAME                   Username at the token issuer.
-  --server URL                  Sync server, e.g. wss://sync.example.com or ws://127.0.0.1:7800.
-  --path PATH                   Realm path on the server, e.g. /alice/notes.
-  --file FILE                   Local Realm file (created if missing).
 
 Actions (default: sync and list the notes):
   --add TEXT                    Add a note before listing.
@@ -31,14 +42,19 @@ Actions (default: sync and list the notes):
 Other:
   --password-stdin              Read the password from the first line of standard input.
                                 Otherwise it is prompted for (without echo).
-  --trust-certificate FILE      Trust this CA certificate (PEM) for https:// and wss://
-                                instead of the system trust store.
+  --trust-certificate FILE      Trust this CA certificate (PEM) for https:// and wss://.
+                                For wss:// it replaces the system trust store; for the
+                                issuer's https:// it is added to it (NODE_EXTRA_CA_CERTS).
   --log-level LEVEL             Sync client log level: all, trace, debug, detail, info, warn,
                                 error, fatal, off (default warn).
   --help                        Show this text.
 `;
 
 const logLevels = ["all", "trace", "debug", "detail", "info", "warn", "error", "fatal", "off"];
+
+// Codes of the errors App reports when the issuer refuses a login.
+const InvalidPassword = 4349;
+const UserAppDomainMismatch = 4302;
 
 class UsageError extends Error {}
 
@@ -62,10 +78,8 @@ function parseCommandLine(argv) {
     options: {
       help: { type: "boolean", short: "h" },
       issuer: { type: "string" },
+      app: { type: "string" },
       user: { type: "string" },
-      server: { type: "string" },
-      path: { type: "string" },
-      file: { type: "string" },
       add: { type: "string" },
       watch: { type: "boolean" },
       "password-stdin": { type: "boolean" },
@@ -76,16 +90,13 @@ function parseCommandLine(argv) {
   if (values.help) {
     return values;
   }
-  for (const name of ["issuer", "user", "server", "path", "file"]) {
+  for (const name of ["issuer", "app", "user"]) {
     if (values[name] === undefined) {
       throw new UsageError(`--${name} is required`);
     }
   }
-  if (!/^wss?:\/\//.test(values.server)) {
-    throw new UsageError("--server must start with ws:// or wss://");
-  }
-  if (!values.path.startsWith("/")) {
-    throw new UsageError("--path must start with /");
+  if (!/^https?:\/\//.test(values.issuer)) {
+    throw new UsageError("--issuer must start with http:// or https://");
   }
   const logLevel = values["log-level"] ?? "warn";
   if (!logLevels.includes(logLevel)) {
@@ -161,19 +172,56 @@ async function run(argv) {
     process.stdout.write(usage);
     return 0;
   }
-  const trustCertificate = args["trust-certificate"];
+  const trustCertificate = args["trust-certificate"] && resolve(args["trust-certificate"]);
+  if (trustCertificate && process.env.NODE_EXTRA_CA_CERTS !== trustCertificate) {
+    // The App's HTTP requests use Node's fetch, which reads extra CA
+    // certificates only at startup: run again with them.
+    const child = spawnSync(process.execPath, process.argv.slice(1), {
+      stdio: "inherit",
+      env: { ...process.env, NODE_EXTRA_CA_CERTS: trustCertificate },
+    });
+    return child.status ?? 1;
+  }
   const password = await readPassword(args["password-stdin"]);
 
   Realm.setLogLevel(args["log-level"]);
 
-  const user = await Realm.TokenUser.logIn({
-    issuerUrl: args.issuer,
-    serverUrl: args.server,
-    username: args.user,
-    password,
-    ssl: trustCertificate ? { certificatePath: trustCertificate } : undefined,
-  });
-  console.error(`Logged in as '${user.id}'`);
+  // User metadata stays in memory; the directory is only needed while running.
+  const appDir = mkdtempSync(join(tmpdir(), "realm-sync-client-"));
+  try {
+    const app = new Realm.App({
+      id: args.app,
+      baseUrl: args.issuer,
+      metadata: { mode: Realm.MetadataMode.InMemory },
+    });
+    const user = await logIn(app, args.user, password);
+    console.error(`Logged in as '${user.id}'`);
+    try {
+      return await sync(args, user, trustCertificate);
+    } finally {
+      // Revokes the refresh token at the issuer.
+      await user.logOut().catch((err) => console.error(`Logging out failed: ${err.message}`));
+    }
+  } finally {
+    rmSync(appDir, { recursive: true, force: true });
+  }
+}
+
+async function logIn(app, username, password) {
+  try {
+    return await app.logIn(Realm.Credentials.usernamePassword(username, password));
+  } catch (err) {
+    if (err.code === InvalidPassword) {
+      throw new Error("Login failed: wrong username or password");
+    }
+    if (err.code === UserAppDomainMismatch) {
+      throw new Error("Login failed: the user has not been granted the app");
+    }
+    throw new Error(`Login failed: ${err.message}`);
+  }
+}
+
+async function sync(args, user, trustCertificate) {
 
   // Settles with the exit code: on a fatal sync error, or when interrupted
   // while watching.
@@ -184,12 +232,10 @@ async function run(argv) {
   let realm;
   try {
     realm = await Realm.open({
-      path: args.file,
       schema: [Note],
       schemaVersion: 1,
       sync: {
         user,
-        partitionValue: args.path,
         ssl: trustCertificate ? { certificatePath: trustCertificate } : undefined,
         onError: (_session, error) => {
           console.error(`Sync error: ${error.message}${error.isFatal ? " (fatal)" : ""}`);
