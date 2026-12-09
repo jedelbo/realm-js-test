@@ -18,8 +18,10 @@ The Realm has a single class, `Note`, with a text, an author and a creation time
 ## What you need
 
 - Node.js 18 or later.
-- realm-js with self-hosted sync, checked out next to this directory as
-  `../realm-js`. `package.json` uses it directly
+- The realm-js fork with self-hosted sync: <https://github.com/jedelbo/realm-js>,
+  branch `je/realm-sync-server`, checked out next to this directory as
+  `../realm-js`. The official realm-js cannot log in at the token issuer.
+  `package.json` uses the fork directly
   (`"realm": "file:../realm-js/packages/realm"`).
 - A checkout of the Realm Core fork with the sync server and the token issuer:
   <https://github.com/jedelbo/realm-core>, branch `je/realm-sync-server`.
@@ -41,8 +43,40 @@ realm-core/       the fork, for the servers
 
 ### realm-js
 
+Clone the fork and check out its `je/realm-sync-server` branch:
+
+```sh
+git clone -b je/realm-sync-server https://github.com/jedelbo/realm-js.git
+```
+
+This client was tested with commit `cb79cd07f` ("Sync with a self-hosted
+realm-token-issuer and realm-sync-server"). If the branch has moved on and
+something does not work, check out that commit:
+
 ```sh
 cd realm-js
+git checkout cb79cd07f
+```
+
+In an existing realm-js checkout, switch to the fork instead:
+
+```sh
+cd realm-js
+git remote add jedelbo https://github.com/jedelbo/realm-js.git
+git fetch jedelbo
+git checkout -b je/realm-sync-server jedelbo/je/realm-sync-server
+```
+
+The fork's `.gitmodules` points the Core submodule at the Core fork, so run
+`git submodule sync` after switching an existing checkout. `git submodule
+update` then checks out the Core commit that realm-js is pinned to,
+`a74785b3c` for `cb79cd07f`. `git submodule status` shows it.
+
+Then build:
+
+```sh
+cd realm-js
+git submodule sync --recursive
 git submodule update --init --recursive
 npm install --ignore-scripts
 npm run build:ts --workspace realm
@@ -63,6 +97,11 @@ git submodule update --init --recursive
 cmake -B .build.debug -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build .build.debug --target RealmSyncServer RealmTokenIssuer
 ```
+
+Build the servers from the same Core commit that realm-js uses, so the client
+and the servers agree on the protocol. If the branch has moved on, run
+`git checkout a74785b3c` (or whatever `git submodule status` shows in
+realm-js) before building.
 
 ### This client
 
