@@ -1,53 +1,57 @@
-import { mkdirSync } from "node:fs";
 import Realm from "realm";
 
-mkdirSync("data", { recursive: true });
-
-// A simple object model stored in a local Realm database file.
+// 1. Define your data model
 class Task extends Realm.Object {
   static schema = {
     name: "Task",
     primaryKey: "_id",
     properties: {
       _id: "objectId",
-      description: "string",
+      name: "string",
       isComplete: { type: "bool", default: false },
-      createdAt: "date",
     },
   };
 }
 
-const realm = await Realm.open({
-  path: "data/tasks.realm",
-  schema: [Task],
-  schemaVersion: 1,
-});
+async function runSyncApp() {
+  // 2. Initialize the Atlas App Services client
+  const app = new Realm.App({ id: "your-atlas-app-id", baseUrl: "edelbo.net" });
 
-try {
-  // Write: all changes must happen inside a write transaction.
+  // 3. Authenticate a user (e.g., Anonymous, Email/Password, or API Key)
+  const credentials = Realm.Credentials.anonymous();
+  const user = await app.logIn(credentials);
+  console.log("Logged in with user ID:", user.id);
+
+  // 4. Open a synced Realm using Flexible Sync
+  const realm = await Realm.open({
+    schema: [Task],
+    sync: {
+      user: user,
+      flexible: true,
+      // Subscribe to specific queries so Atlas knows what data to sync
+      initialSubscriptions: {
+        update(subs, realm) {
+          subs.add(realm.objects(Task));
+        },
+      },
+    },
+  });
+
+  // 5. Write data locally (automatically syncs in the background when connected)
   realm.write(() => {
-    realm.create(Task, {
+    realm.create("Task", {
       _id: new Realm.BSON.ObjectId(),
-      description: `Example task created at ${new Date().toISOString()}`,
-      createdAt: new Date(),
+      name: "Test legacy sync",
+      isComplete: false,
     });
   });
 
-  // Read and query.
-  const tasks = realm.objects(Task).sorted("createdAt");
-  const open = tasks.filtered("isComplete == false");
-  console.log(`Total tasks: ${tasks.length}, open: ${open.length}`);
+  // Wait for local changes to upload (if connected to a live server)
+  await realm.syncSession?.uploadAllLocalChanges();
 
-  // Update: mark the oldest open task complete.
-  if (open.length > 1) {
-    realm.write(() => {
-      open[0].isComplete = true;
-    });
-  }
-
-  for (const t of tasks) {
-    console.log(`${t.isComplete ? "[x]" : "[ ]"} ${t.description}`);
-  }
-} finally {
+  // 6. Clean up
   realm.close();
 }
+
+runSyncApp().catch(console.error);
+
