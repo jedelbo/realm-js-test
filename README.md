@@ -178,9 +178,10 @@ The client always syncs the app's default Realm. On the server that Realm is
 
 - **`Login failed: wrong username or password`.** The username or the password
   is wrong.
-- **`Sync error: Permission denied (BIND) (fatal)` after `--add`.** The user has
-  no upload access, so the server refused the note. Core uses the same message
-  for every refused request, not only for BIND. The note stays in the user's
+- **`Upload failed: Permission denied (BIND)` after `--add`**, followed by
+  `Sync error: Permission denied (BIND) (fatal)`. The user has no upload
+  access, so the server refused the note. Core uses the same message for every
+  refused request, not only for BIND. The note stays in the user's
   local file and is sent again on every later run, so delete
   `realm-sync/<app id>/<username>` to get rid of it.
 - **Nothing syncs.** Run with `--log-level info` to see the sync client's

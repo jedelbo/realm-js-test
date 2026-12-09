@@ -10,7 +10,8 @@
 // The issuer lets the user in if they have been granted the app, and the
 // client syncs the app's Realm.
 // The login is kept in memory only, and the refresh token is revoked when
-// the client exits.
+// the client exits. The user's copy of the Realm is kept in
+// realm-sync/<app id>/<user>/default.realm below the current directory.
 //
 // The Realm has a single class, Note. Every run downloads the server's
 // state, optionally adds a note, uploads it, and prints all notes. With
@@ -19,9 +20,7 @@
 // (src/realm/exec/realm_sync_client.cpp). See --help.
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import Realm from "realm";
@@ -186,25 +185,34 @@ async function run(argv) {
 
   Realm.setLogLevel(args["log-level"]);
 
-  // User metadata stays in memory; the directory is only needed while running.
-  const appDir = mkdtempSync(join(tmpdir(), "realm-sync-client-"));
+  // The login stays in memory. The App keeps its files, the users' Realms, in
+  // realm-sync/ below the current directory.
+  const app = new Realm.App({
+    id: args.app,
+    baseUrl: args.issuer,
+    metadata: { mode: Realm.MetadataMode.InMemory },
+  });
+  const user = await logIn(app, args.user, password);
+  console.error(`Logged in as '${user.id}'`);
   try {
-    const app = new Realm.App({
-      id: args.app,
-      baseUrl: args.issuer,
-      metadata: { mode: Realm.MetadataMode.InMemory },
-    });
-    const user = await logIn(app, args.user, password);
-    console.error(`Logged in as '${user.id}'`);
-    try {
-      return await sync(args, user, trustCertificate);
-    } finally {
-      // Revokes the refresh token at the issuer.
-      await user.logOut().catch((err) => console.error(`Logging out failed: ${err.message}`));
-    }
+    return await sync(args, user, trustCertificate);
   } finally {
-    rmSync(appDir, { recursive: true, force: true });
+    // Revokes the refresh token at the issuer.
+    await user.logOut().catch((err) => console.error(`Logging out failed: ${errorMessage(err)}`));
   }
+}
+
+// The message of an error the SDK reports. Not every rejection is an Error:
+// SyncSession's uploadAllLocalChanges() and downloadAllServerChanges() reject
+// with Core's status, a plain { isOk, code, reason } object.
+function errorMessage(err) {
+  if (err instanceof Error) {
+    return err.message;
+  }
+  if (typeof err?.reason === "string") {
+    return err.reason;
+  }
+  return String(err);
 }
 
 async function logIn(app, username, password) {
@@ -217,7 +225,7 @@ async function logIn(app, username, password) {
     if (err.code === UserAppDomainMismatch) {
       throw new Error("Login failed: the user has not been granted the app");
     }
-    throw new Error(`Login failed: ${err.message}`);
+    throw new Error(`Login failed: ${errorMessage(err)}`);
   }
 }
 
@@ -246,7 +254,7 @@ async function sync(args, user, trustCertificate) {
       },
     });
   } catch (err) {
-    console.error(`Opening the Realm failed: ${err.message}`);
+    console.error(`Opening the Realm failed: ${errorMessage(err)}`);
     return 1;
   }
 
@@ -264,7 +272,7 @@ async function sync(args, user, trustCertificate) {
       try {
         await Promise.race([realm.syncSession.uploadAllLocalChanges(), stopped]);
       } catch (err) {
-        console.error(`Upload failed: ${err.message}`);
+        console.error(`Upload failed: ${errorMessage(err)}`);
         return 1;
       }
     }
@@ -300,7 +308,7 @@ try {
     console.error(`Error: ${err.message}\n\n${usage}`);
     exitCode = 2;
   } else {
-    console.error(`Error: ${err.message}`);
+    console.error(`Error: ${errorMessage(err)}`);
     exitCode = 1;
   }
 }
